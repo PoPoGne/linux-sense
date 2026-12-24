@@ -61,6 +61,7 @@ KEY_KBDILLUMDOWN = 229
 KEY_KBDILLUMUP = 230
 KB_STEP = 5
 INPUT_EVENT = struct.Struct("llHHi")
+KEYBOARD_NAME = "AT Translated Set 2 keyboard"
 
 # The driver does not register a "kbd_backlight" LED, so UPower and Plasma do not see
 # the keyboard (popup always at 0%). The daemon creates one from userspace (uleds module)
@@ -380,35 +381,59 @@ class Daemon:
         return choices if self.ac else [p for p in choices if p not in AC_ONLY]
 
     @staticmethod
-    def _keyboard_device():
-        name = None
+    def _keyboard_devices():
+        """Event nodes that can deliver the internal keyboard's keys.
+
+        Programs with global hotkeys (e.g. Handy, via handy-keys) grab the real
+        keyboard and re-emit its keys on a virtual one, named after it: while
+        grabbed, the real device is silent, so both have to be read.
+        """
+        name, paths = "", set()
         for line in read("/proc/bus/input/devices", "").splitlines():
             if line.startswith("N: Name="):
                 name = line.split("=", 1)[1].strip('"')
-            elif line.startswith("H: Handlers=") and name == "AT Translated Set 2 keyboard":
-                for h in line.split("=", 1)[1].split():
-                    if h.startswith("event"):
-                        return f"/dev/input/{h}"
-        return None
+            elif line.startswith("H: Handlers=") and (
+                    name == KEYBOARD_NAME or name.endswith("passthrough: " + KEYBOARD_NAME)):
+                paths.update(f"/dev/input/{h}" for h in line.split("=", 1)[1].split()
+                             if h.startswith("event"))
+        return paths
 
     def watch_backlight_keys(self):
         """Fn+F11/Fn+F12: corrects the firmware step (see KB_STEP).
 
-        Reads the keyboard without grabbing it and only considers the two
-        backlight key codes: all other keys are ignored. LED and popup are
-        updated by notify_backlight, so mashing the keys is never slowed down.
+        Reads the keyboards without grabbing them and only considers the two
+        backlight key codes: all other keys are ignored. The device list is
+        refreshed every second, because virtual keyboards come and go. LED and
+        popup are updated by notify_backlight, so mashing the keys is never
+        slowed down.
         """
         if not self.hw.has_keyboard():
             return
-        path = self._keyboard_device()
-        if not path:
-            log.warning("internal keyboard not found: brightness keys not handled")
-            return
-        with open(path, "rb", buffering=0) as dev:
-            while self.running:
-                if not select.select([dev], [], [], 1)[0]:
+        devices = {}  # path -> file
+        scanned = 0
+        while self.running:
+            if time.monotonic() - scanned >= 1:
+                scanned = time.monotonic()
+                paths = self._keyboard_devices()
+                for path in set(devices) - paths:
+                    devices.pop(path).close()
+                for path in paths - set(devices):
+                    try:
+                        devices[path] = open(path, "rb", buffering=0)
+                        log.info("brightness keys: reading %s", path)
+                    except OSError as e:
+                        log.warning("cannot read %s: %s", path, e)
+            if not devices:
+                time.sleep(1)
+                continue
+            ready = select.select(list(devices.values()), [], [], 1)[0]
+            for dev in ready:
+                try:
+                    data = dev.read(INPUT_EVENT.size * 64)
+                except OSError:  # device removed
+                    devices = {p: f for p, f in devices.items() if f is not dev}
+                    dev.close()
                     continue
-                data = dev.read(INPUT_EVENT.size * 64)
                 for i in range(0, len(data) - INPUT_EVENT.size + 1, INPUT_EVENT.size):
                     _, _, etype, code, value = INPUT_EVENT.unpack_from(data, i)
                     if etype == 1 and value in (1, 2) and code in (KEY_KBDILLUMDOWN, KEY_KBDILLUMUP):
